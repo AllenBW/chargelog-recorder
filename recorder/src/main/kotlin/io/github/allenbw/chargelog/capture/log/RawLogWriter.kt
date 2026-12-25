@@ -70,13 +70,15 @@ class RawLogWriter(private val dir: File) {
      *
      * All or nothing: when the header cannot be written the writer is closed again before the
      * exception leaves, so a failed open never strands an open writer that the next [open] would
-     * refuse. Opening while a log is already open is a caller error and throws
+     * refuse, and the file it created is deleted, so a retry never writes a second header into it.
+     * Opening while a log is already open is a caller error and throws
      * [IllegalStateException]; so does [append] with no log open.
      */
     fun open(header: RawLine.Header): File {
         check(writer == null) { "session log already open: ${currentFile?.name}" }
         dir.mkdirs()
         val f = File(dir, sessionFileName(header.sessionStartWallClockMs))
+        val fresh = f.length() == 0L
         val s = openStream(f)
         stream = s
         writer = s.bufferedWriter()
@@ -85,6 +87,7 @@ class RawLogWriter(private val dir: File) {
             append(header)
         } catch (e: IOException) {
             close()
+            if (fresh) f.delete()
             throw e
         }
         return f

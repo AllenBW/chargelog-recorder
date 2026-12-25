@@ -43,6 +43,30 @@ app produced it, which is why the field is there.
 
 ### Fixed
 
+- A session log that could not be created at plug-in (a full disk, a directory that refused the
+  write) is created as soon as a later line can be written, instead of the whole charge being lost.
+  The late log starts at its first line, not at the plug-in, so its length counts only time that was
+  recorded, and it has no `session_start` or opening `cadence` line. A charge that ends before its
+  log could open still leaves no file.
+- A recorder that is writing nothing no longer posts healthy readings. A minute after the last
+  completed tick, the ticks' own posts stop and `RecorderHost.content` is handed the last sample
+  recorded this session, or a null `sample` when there is none: `RecorderState.Recording` could
+  already carry null there, but only until the first tick, and it can now stand for as long as
+  nothing is recorded. The first such post of a quiet spell bypasses the `dedupeKey` gate. A host
+  that already renders a null sample needs no change.
+- `RecorderState.Recording.recentLevels` is empty until this session's log is open. It could carry
+  the previous session's levels into a new charge's first notification, and with them a false ETA.
+- `RawLogWriter.open` deletes the file it started when the header cannot be written.
+- An import that is cancelled lands nothing afterwards. `Replay.ingestExternal` now looks for the
+  cancellation once more under the projection's lock, right before the file lands. Taking the lock
+  is not such a check when it is free, so an import cancelled while its stream was being read could
+  still land, after a host that had cancelled it in order to delete was done deleting. No signature
+  changes.
+
+## [1.1.0] — 2026-11-21
+
+### Fixed
+
 - The record switch's idle post runs on `Dispatchers.IO`, as the recaps' posts already did, not
   on `Dispatchers.Default`. It calls the host's `content`, and on a two-core device a slow
   `content` beside a pump busy writing left a re-plugged session's first tick with no worker, so

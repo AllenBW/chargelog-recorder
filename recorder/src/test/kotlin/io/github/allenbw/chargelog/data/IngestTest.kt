@@ -7,12 +7,15 @@ import io.github.allenbw.chargelog.capture.log.DeviceKinds
 import io.github.allenbw.chargelog.capture.log.EventKinds
 import io.github.allenbw.chargelog.capture.log.NdjsonCodec
 import io.github.allenbw.chargelog.capture.log.RawLine
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import java.io.ByteArrayInputStream
 import java.io.File
 import java.io.InputStream
 
@@ -163,6 +166,22 @@ class IngestTest {
         val r = runBlocking { Replay.ingestExternal(body.byteInputStream(), dirs(), dao) }
         assertTrue(r is IngestResult.Imported)
         assertEquals(1, dao.samplesBySession.getValue(5000L).size)
+    }
+
+    private class EndsWith(bytes: ByteArray, private val atTheEnd: () -> Unit) : ByteArrayInputStream(bytes) {
+        override fun close() = atTheEnd()
+    }
+
+    @Test
+    fun `an import cancelled before its file lands leaves no file and no row, even with the lock free`() {
+        val dao = FakeCaptureDao()
+        val body = text(header(5000L, "w1"), RawLine.Sample(t = 6000, e = 20, level = 60)).toByteArray()
+        runBlocking {
+            launch { Replay.ingestExternal(EndsWith(body) { this@launch.cancel() }, dirs(), dao) }.join()
+        }
+        assertEquals(emptyMap<Long, SessionEntity>(), dao.sessions)
+        assertEquals(emptyList<File>(), File(tmp.root, "synced").walkTopDown().filter { it.isFile }.toList())
+        assertEquals(emptyList<String>(), incomingLeft())
     }
 
     @Test

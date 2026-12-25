@@ -9,6 +9,8 @@ import io.github.allenbw.chargelog.capture.log.NdjsonCodec
 import io.github.allenbw.chargelog.capture.log.RawLine
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -65,6 +67,11 @@ internal object IngestLimits {
  * line a session log has ([IngestReasons.NO_HEADER]), so neither is ever staged whole. A file
  * past [Replay.MAX_SAMPLES] samples is refused as [IngestReasons.TOO_LARGE] too.
  *
+ * Cancelling is final. The last look at whether the caller was cancelled is taken under that lock,
+ * so a host that cancels an import and then deletes, through any function here that takes the lock,
+ * finds everything the import landed, and nothing lands after. A stream blocked in a read may hold
+ * its thread longer; what it was copying is dropped.
+ *
  * A database error never reaches the caller, who typically runs this from a UI coroutine where a
  * throw ends the process. One before the file lands — the `SQLiteDiskIOException` of a failing
  * disk, any other [SQLException] — refuses the import as [IngestReasons.IO] and leaves nothing.
@@ -100,7 +107,10 @@ private suspend fun Replay.ingestFile(tmp: File, dirs: LogDirs, dao: CaptureDao)
     return when {
         p == null -> IngestResult.Rejected(IngestReasons.NO_HEADER)
         deviceId == null -> IngestResult.Rejected(IngestReasons.MISSING_DEVICE_IDENTITY)
-        else -> mutex.withLock { withContext(NonCancellable) { land(p, deviceId, tmp, dirs, dao) } }
+        else -> mutex.withLock {
+            currentCoroutineContext().ensureActive()
+            withContext(NonCancellable) { land(p, deviceId, tmp, dirs, dao) }
+        }
     }
 }
 

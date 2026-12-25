@@ -184,8 +184,10 @@ what a reader keys that transform on).
 | `kind` | One of a fixed set of string constants (below). |
 | `detail` | Nullable, free-form and `kind`-specific — a `key=value`-shaped string where present, e.g. `"deg=0.0"` for `hinge`, `"tickMs=1000,policy=tick"` for `cadence`, `"hinge=<sensor name>"` for `service_start`. |
 
-Known `kind` values: `session_start`, `session_end`, `gap` (a sampling silence long enough to be
-worth marking explicitly), `power_connected`, `power_disconnected`, `boot` (an
+Known `kind` values: `session_start` (absent, with the opening `cadence`, from a log the recorder
+could not create at plug-in and created later in the charge; its header's start is its first line's
+time, not the plug-in's, because nothing before that line was recorded), `session_end`, `gap` (a sampling silence
+long enough to be worth marking explicitly), `power_connected`, `power_disconnected`, `boot` (an
 `ACTION_BOOT_COMPLETED` broadcast was received — not necessarily a reboot: Android 15+ re-delivers
 this when an app leaves the force-stopped state, so a `boot` line can mean either; the elapsed-time
 field (`e`) is the discriminator, since it resets to near zero across a real reboot but runs

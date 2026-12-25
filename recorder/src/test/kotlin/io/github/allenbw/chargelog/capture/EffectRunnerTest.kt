@@ -7,6 +7,7 @@ import io.github.allenbw.chargelog.capture.log.EventKinds
 import io.github.allenbw.chargelog.capture.log.NdjsonCodec
 import io.github.allenbw.chargelog.capture.log.RawLine
 import io.github.allenbw.chargelog.capture.log.RawLogWriter
+import io.github.allenbw.chargelog.data.Replay
 import io.github.allenbw.chargelog.measure.GaugeProfile
 import io.github.allenbw.chargelog.measure.GaugeProfiles
 import io.github.allenbw.chargelog.measure.GaugeScaleProbe
@@ -34,9 +35,11 @@ class EffectRunnerTest {
         var wakeLockError: Error? = null
         var held = false
         var beats = 0
+        var misses = 0
         val events = mutableListOf<RawLine.Event>()
         val modes = mutableListOf<SamplingMode>()
         val closed = mutableListOf<File>()
+        val lateStarts = mutableListOf<Long>()
         val learned = mutableListOf<GaugeProfile>()
 
         override fun appendEvent(event: RawLine.Event) {
@@ -61,14 +64,18 @@ class EffectRunnerTest {
             closed += file
         }
 
+        override fun onLateOpen(startMs: Long) {
+            lateStarts += startMs
+        }
+
         override fun fallbackGauge(): GaugeProfile = GaugeProfiles.PHONE
 
         override fun onGaugeLearned(profile: GaugeProfile) {
             learned += profile
         }
 
-        override fun beat() {
-            beats++
+        override fun onTick(written: Boolean) {
+            if (written) beats++ else misses++
         }
     }
 
@@ -156,6 +163,80 @@ class EffectRunnerTest {
         assertTrue(r.handle(CaptureInput.PowerConnected(t = 9_000, e = 8_000)))
         assertTrue(log.isOpen)
         assertTrue(lines(log.currentFile!!).first() is RawLine.Header)
+    }
+
+    @Test fun `a log refused at plug-in opens mid-charge, starting at the first line it holds`() {
+        var refuse = true
+        val log = refusingOpen { refuse }
+        val r = runner(log)
+        r.handle(CaptureInput.PowerConnected(t = 1_000, e = 0, cycleCount = 212))
+        assertFalse(r.handle(CaptureInput.Tick(charging(e = 1_000))))
+        assertEquals(null, LiveFeed.state.value)
+
+        refuse = false
+        assertTrue(r.handle(CaptureInput.Tick(charging(e = 2_000, ua = 2_100_000L))))
+        assertTrue(r.handle(CaptureInput.Tick(charging(e = 3_000, ua = 2_200_000L))))
+
+        val file = RawLogWriter.sessionFiles(tmp.root).single()
+        val late = lines(file)
+        assertEquals("the late log claims time nothing recorded", 3_000L, (late.first() as RawLine.Header).sessionStartWallClockMs)
+        assertEquals("session-3000.ndjson", file.name)
+        assertEquals("the service was not told the late log's name", 3_000L, ports.lateStarts.last())
+        assertEquals(212, (late.first() as RawLine.Header).cycleCount)
+        assertEquals(1, late.count { it is RawLine.Header })
+        assertEquals(listOf(2_100_000L, 2_200_000L), late.filterIsInstance<RawLine.Sample>().map { it.currentRaw })
+        assertEquals(true, LiveFeed.state.value?.recording)
+        assertEquals(3_000L, LiveFeed.state.value?.sessionStartMs)
+
+        assertTrue(r.handle(CaptureInput.PowerDisconnected(t = 5_000, e = 4_000)))
+        assertEquals(EventKinds.SESSION_END, kinds(file).last())
+        assertEquals("the duration counts time nothing recorded", 2_000L, Replay.parse(file)!!.session.let { it.endedAtMs!! - it.startedAtMs })
+    }
+
+    @Test fun `a charge that ends before its log could open leaves no file behind`() {
+        var refuse = true
+        val log = refusingOpen { refuse }
+        val r = runner(log)
+        r.handle(CaptureInput.PowerConnected(t = 1_000, e = 0))
+        r.handle(CaptureInput.Tick(charging(e = 1_000)))
+
+        refuse = false
+        assertFalse(r.handle(CaptureInput.PowerDisconnected(t = 5_000, e = 4_000)))
+
+        assertEquals("session_end opened a log for a charge that had ended", emptyList<File>(), RawLogWriter.sessionFiles(tmp.root))
+        assertFalse(log.isOpen)
+        assertFalse(ports.held)
+    }
+
+    @Test fun `a log that opens after the charge settled still tells the live feed it is event-sampled`() {
+        var refuse = true
+        val r = runner(refusingOpen { refuse })
+        r.handle(CaptureInput.PowerConnected(t = 1_000, e = 0))
+        r.handle(CaptureInput.Tick(charging(e = 1_000).copy(level = 100, status = BatteryStatus.FULL)))
+        r.handle(CaptureInput.Tick(charging(e = 122_000).copy(level = 100, status = BatteryStatus.FULL)))
+        assertEquals("the charge did not settle", SamplingMode.EVENT, ports.modes.last())
+
+        refuse = false
+        assertTrue(r.handle(CaptureInput.Tick(charging(e = 180_000, ua = 0L).copy(level = 100, status = BatteryStatus.FULL))))
+
+        assertEquals(true, LiveFeed.state.value?.recording)
+        assertEquals(true, LiveFeed.state.value?.eventSampled)
+    }
+
+    @Test fun `an unchanged reading after a refused write is a miss, not a beat`() {
+        var refuse = true
+        val r = runner(refusingOpen { refuse })
+        r.handle(CaptureInput.PowerConnected(t = 1_000, e = 0))
+        r.handle(CaptureInput.Tick(charging(e = 1_000)))
+        assertTrue("an unchanged reading writes nothing, so nothing failed", r.handle(CaptureInput.Tick(charging(e = 2_000))))
+        assertEquals("a tick that wrote nothing beat over a log that takes nothing", 0, ports.beats)
+        assertEquals(2, ports.misses)
+
+        refuse = false
+        r.handle(CaptureInput.Tick(charging(e = 3_000, ua = 2_100_000L)))
+        r.handle(CaptureInput.Tick(charging(e = 4_000, ua = 2_100_000L)))
+        assertEquals(2, ports.beats)
+        assertEquals(2, ports.misses)
     }
 
     @Test fun `a log left open is closed before the next session opens, never written into`() {

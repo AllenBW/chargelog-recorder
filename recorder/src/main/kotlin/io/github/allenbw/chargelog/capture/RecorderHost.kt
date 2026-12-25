@@ -120,13 +120,15 @@ interface RecorderHost {
      * post (transitions bypass the gate), [build] is not called.
      *
      * Also called again, about once a minute of awake time, while a session samples on the tick and
-     * no tick has completed in that long — with the last sample the recorder recorded, so its `t`
-     * is old (the recorder also restarts its tick loop if it finds it gone). That is the only way a
-     * host can show that the recorder has gone quiet: a stopped tick loop never calls this, and the
-     * notification it last posted would otherwise stand as if the recorder were fine. A host that
-     * wants to say so compares the sample's `t` with its own clock; one that does not returns the
-     * same content and the gate drops it. Nothing changes once a session settles to event sampling,
-     * where silence means the battery has not changed.
+     * no tick has completed in that long — with the last sample the recorder recorded this session,
+     * so its `t` is old, or with a null sample when it has recorded none (the recorder also restarts
+     * its tick loop if it finds it gone). That is the only way a host can show that the recorder has
+     * gone quiet: a stopped tick loop never calls this, and a running one whose readings cannot be
+     * written has its own posts dropped while it lasts. A host that wants to say so compares the
+     * sample's `t` with its own clock; one that does not returns the same content, and after the
+     * first such post, which bypasses the gate, the gate drops it. Once a session settles to event
+     * sampling, where silence means the battery has not changed, only a reading that could not be
+     * written brings this call.
      *
      * "Thread-safe" here means: **compute from [state] and return; do not touch shared mutable
      * state.** Three threads call this, and the recorder makes no promise about which, in what
@@ -194,11 +196,12 @@ sealed interface RecorderState {
     data class Idle(val recap: SessionRecap?, val recordEnabled: Boolean) : RecorderState
 
     /**
-     * Recording. [sample] is the latest reading (null until the first one lands).
-     * [sessionStartMs] is null in the brief window between the plug-in and the session file
-     * opening; [lastRecap] is the previous session, offered as a fallback identity for a
-     * host's "open session" affordance in that window. [recentLevels] is the recent
-     * `(elapsedRealtimeMs, level%)` history the host may project an ETA from.
+     * Recording. [sample] is the latest reading (null until the first one lands, and for as long
+     * as none can be written). [sessionStartMs] is null between the plug-in and the session file
+     * opening, a brief window unless the file cannot be created; [lastRecap] is the previous
+     * session, offered as a fallback identity for a host's "open session" affordance in that
+     * window. [recentLevels] is the recent `(elapsedRealtimeMs, level%)` history the host may
+     * project an ETA from.
      */
     data class Recording(
         val sample: RawLine.Sample?,

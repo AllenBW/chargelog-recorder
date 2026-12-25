@@ -108,7 +108,7 @@ class RecordingService : Service() {
 
     private val quiet = QuietWatch(
         clock = SystemClock::uptimeMillis,
-        repost = { LiveFeed.state.value?.sample?.let { poster.post(host.content(recordingState(it))) } },
+        repost = { force -> poster.post(host.content(recordingState(liveSession()?.sample)), force) },
         rearm = {
             Log.w(TAG, "tick loop gone while sampling on the tick; re-arming")
             startTicking()
@@ -142,6 +142,8 @@ class RecordingService : Service() {
             scope.launch(Dispatchers.IO) { postIdle(recaps.offer(rank, recapOf(file))) }
         }
 
+        override fun onLateOpen(startMs: Long) = recaps.opening(startMs)
+
         override fun fallbackGauge(): GaugeProfile = host.gaugeProfile()
 
         override fun onGaugeLearned(profile: GaugeProfile) {
@@ -149,7 +151,7 @@ class RecordingService : Service() {
             host.onGaugeRefined(profile)
         }
 
-        override fun beat() = quiet.beat()
+        override fun onTick(written: Boolean) = if (written) quiet.beat() else quiet.miss()
     }
 
     private val thermalListener = PowerManager.OnThermalStatusChangedListener { status ->
@@ -191,10 +193,10 @@ class RecordingService : Service() {
                                 EventKinds.CHARGING_STATUS, "status=$status")))
                         }
                     }
-                    if (samplingMode == SamplingMode.EVENT && LiveFeed.state.value?.recording == true) {
+                    if (samplingMode == SamplingMode.EVENT && effects.recording) {
                         val s = snapshots.sample(screenOn, hinge.latestDeg).copy(thermalStatus = thermalStatus)
                         submit(CaptureInput.Tick(s))
-                        poster.post(host.content(recordingState(s)))
+                        poster.post(host.content(recordingState(s)), superseded = ::unshown)
                     }
                     snapshots.lastSticky?.let { host.onBatteryState(it.level, (it.plugged ?: 0) > 0, screenOn) }
                 }
@@ -327,6 +329,7 @@ class RecordingService : Service() {
         submit(CaptureInput.PowerConnected(t, e, host.chargeTargetLevel(), snapshots.lastSticky?.cycleCount))
         samplingMode = SamplingMode.TICK
         plugged = true
+        quiet.opened()
         startTicking()
         watchQuiet()
     }
@@ -342,7 +345,7 @@ class RecordingService : Service() {
             while (isActive) {
                 val s = snapshots.sample(screenOn, hinge.latestDeg).copy(thermalStatus = thermalStatus)
                 submit(CaptureInput.Tick(s))
-                poster.post(host.content(recordingState(s)), force = first, superseded = { !plugged })
+                poster.post(host.content(recordingState(s)), force = first, superseded = ::unshown)
                 first = false
                 delay(tickMs)
             }
@@ -355,7 +358,7 @@ class RecordingService : Service() {
         quietJob = scope.launch(Dispatchers.Main) {
             while (isActive) {
                 delay(QuietWatch.PERIOD_MS)
-                quiet.check(plugged && LiveFeed.state.value?.recording == true, samplingMode, tickJob?.isActive == true)
+                quiet.check(plugged && effects.recording, samplingMode, tickJob?.isActive == true)
             }
         }
     }
@@ -378,11 +381,16 @@ class RecordingService : Service() {
     private fun idleState(recap: SessionRecap? = recaps.current.recap): RecorderState.Idle =
         RecorderState.Idle(recap = recap, recordEnabled = CapturePrefs.recordEnabled(this))
 
-    private fun recordingState(sample: RawLine.Sample): RecorderState.Recording {
-        val snap = LiveFeed.state.value
+    // TRAP docs/recording-service-threading.md — a reading the pump is not writing is never posted as live
+    private fun unshown(): Boolean = !plugged || quiet.isQuiet(samplingMode)
+
+    private fun liveSession(): LiveFeed.Snapshot? = LiveFeed.state.value?.takeIf { it.recording }
+
+    private fun recordingState(sample: RawLine.Sample?): RecorderState.Recording {
+        val snap = liveSession()
         return RecorderState.Recording(
             sample = sample,
-            sessionStartMs = if (snap?.recording == true) snap.sessionStartMs else null,
+            sessionStartMs = snap?.sessionStartMs,
             lastRecap = recaps.current.recap,
             recentLevels = snap?.recentLevels ?: emptyList(),
         )

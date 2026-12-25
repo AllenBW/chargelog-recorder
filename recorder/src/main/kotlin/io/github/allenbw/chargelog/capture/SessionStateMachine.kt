@@ -84,6 +84,7 @@ class SessionStateMachine(profile: SamplerProfile) {
         const val EVENT_GAP_TICK_MS = 100_000L
     }
 
+    @Volatile
     var recording = false
         private set
 

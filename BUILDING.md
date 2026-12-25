@@ -11,8 +11,8 @@ Reproducibility matters here; these versions are exact and match the ChargeLog a
 | Tool | Version |
 |---|---|
 | JDK | 17 (any vendor; CI uses Temurin 17) |
-| Gradle | 9.8.2 (wrapper, sha-pinned — always use `./gradlew`) |
-| Android Gradle Plugin | 9.4.1 (built-in Kotlin — `org.jetbrains.kotlin.android` is deliberately absent) |
+| Gradle | 9.9.4 (wrapper, sha-pinned — always use `./gradlew`) |
+| Android Gradle Plugin | 9.5.3 (built-in Kotlin — `org.jetbrains.kotlin.android` is deliberately absent) |
 | Kotlin / Compose compiler | 2.4.21 |
 | compileSdk / minSdk | 37 / 31 |
 | SDK build-tools | 36.0.0 |

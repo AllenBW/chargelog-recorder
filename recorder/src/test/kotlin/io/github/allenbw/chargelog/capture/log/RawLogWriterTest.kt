@@ -90,6 +90,27 @@ class RawLogWriterTest {
     }
 
     @Test
+    fun `an open whose header cannot be written leaves no file, so a retry writes one header`() {
+        var full = true
+        val w = RawLogWriter(tmp.root) { f ->
+            object : FilterOutputStream(FileOutputStream(f, true)) {
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    out.write(b, off, if (full) len / 2 else len)
+                    if (full) throw IOException("No space left on device")
+                }
+            }
+        }
+        assertThrows(IOException::class.java) { w.open(header) }
+        assertFalse(w.isOpen)
+        assertEquals(emptyList<File>(), RawLogWriter.sessionFiles(tmp.root))
+
+        full = false
+        val f = w.open(header)
+        w.close()
+        assertEquals(listOf(header), f.readLines().map(NdjsonCodec::decode))
+    }
+
+    @Test
     fun `close syncs and the file is readable and complete afterwards`() {
         val w = RawLogWriter(tmp.root)
         val f = w.open(header)

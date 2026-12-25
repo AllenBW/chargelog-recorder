@@ -44,11 +44,13 @@ and it needs no memory barrier because both sides are the main thread.
 
 ## What `@Volatile` is doing
 
-`screenOn`, `thermalStatus`, `lastChargingStatus`, `samplingMode`, and `QuietWatch`'s
-`lastBeatMs`: publication only — a single reference or primitive swap read from another thread. No
-compound invariant is defended by any of them. `plugged` is published the same way; the order the
-guarded posts rely on comes from the poster's lock, below. The last recap is not among them: which
-one is kept is a compare-and-set, not a swap ("Which recap the idle notification names", below).
+`screenOn`, `thermalStatus`, `lastChargingStatus`, `samplingMode`, `SessionStateMachine.recording`,
+and `QuietWatch`'s `lastBeatMs` and `missed`: publication only — a single reference or primitive
+swap read from another thread. No compound invariant is defended by any of them. (`beat` writes
+`lastBeatMs` before it clears `missed`, so a reader between the two sees a fresh beat.) `plugged`
+is published the same way; the order the guarded posts rely on comes from the poster's lock, below.
+The last recap is not among them: which one is kept is a compare-and-set, not a swap ("Which recap
+the idle notification names", below).
 
 ## One post at a time
 
@@ -242,28 +244,59 @@ no longer listen to the switch.
 
 ## The quiet re-post
 
-Every notification the recorder posts while recording is built from a sample taken that instant,
-so a host that judges freshness from the sample's age always sees it fresh — and when the tick loop
-stops, nothing calls `RecorderHost.content` again. The last notification then stands, progress bar
-and system chronometer included, as if the recorder were fine. `quietJob` is the second caller.
+The notification a tick posts is built from a sample taken that instant, so a host that judges
+freshness from the sample's age always sees it fresh. That goes wrong two ways. When the tick loop
+stops, nothing calls `RecorderHost.content` again, and the last notification stands, progress bar
+and system chronometer included, as if the recorder were fine. When the tick loop runs and the pump
+writes nothing, every tick posts a healthy reading that no log holds. `quietJob` is the second
+caller, for the first; dropping the ticks' own posts while the pump is quiet is for the second.
 
 It runs on the main thread from the session's open (`openSessionIfEnabled`) to the unplug (and is
 cancelled in `onDestroy` before the drain), waking every `QuietWatch.PERIOD_MS` (60 s). If the
-session is open, sampling is `TICK`, and no **beat** has landed in that long, it hands
-`RecorderHost.content` the last sample `LiveFeed` holds and posts the result through the usual
-gate, never forced. If the ticker is also gone (`tickJob` not active), it logs and starts it again.
-The host decides what an old sample means; the recorder only guarantees the call. What carries the
-weight:
+session is open, sampling is `TICK`, and no **beat** has landed in that long, the pump is
+**quiet**: the check hands `RecorderHost.content` the last sample `LiveFeed` holds for this session
+and posts the result. The first re-post of a quiet spell is forced; the later ones go through the
+usual gate. If the ticker is also gone (`tickJob` not active), it logs and starts it again. The host
+decides what an old sample means; the recorder only guarantees the call. What carries the weight:
 
-- **Tick sampling only.** After settle the recorder samples on battery broadcasts, and silence
-  there means the battery has not changed — real captures go hours without one. The rule would
-  cry wolf every night.
-- **The beat is stamped by the pump** — `EffectRunner.handle` calls `EffectPorts.beat` after a
-  `Tick` input whose every effect ran — not by the tick loop. A tick loop that keeps sampling into
-  a pump stuck on a blocked write is no healthier than one that stopped, and `LiveFeed`, which
-  every in-app surface reads, has frozen either way. `startTicking` also stamps it, or the
-  instant between the pump writing `TICK` and the ticker starting would see a beat from before the
-  settle.
+- **While the pump is quiet, a sample's own post is dropped** (`unshown`, read as the poster's
+  `superseded`, inside its lock). Until 2026-12-24 it was not: a disk that refused every write
+  mid-charge left the tick loop posting its fresh, unwritten reading at every opening of the
+  five-second gate, and the gate dropped most of the quiet re-posts, so the shade showed a healthy
+  charge that nothing was recording. For the first minute the ticks still post what they read.
+- **The first re-post is forced** because a tick may have posted seconds before the pump was judged
+  quiet, and the gate would drop the re-post and leave that tick's reading up for another minute.
+- **The open session is the machine's** (`SessionStateMachine.recording`), not `LiveFeed`'s. A
+  session whose log could not be created never reaches `LiveFeed`, so until 2026-12-24 the watch
+  took it for no session at all, and the ticks went on saying "charging" over a charge that was
+  being lost.
+- **A session with nothing recorded re-posts a null sample**, with a null `sessionStartMs` and no
+  levels. `recordingState` reads `LiveFeed` only while it says it is recording: a closed session's
+  feed keeps its last sample and levels on purpose, and they are not this charge's.
+- **Silence is judged on the tick only.** After settle the recorder samples on battery broadcasts,
+  and silence there means the battery has not changed — real captures go hours without one. The
+  rule would cry wolf every night.
+- **A refused write is quiet in either mode.** `EffectRunner` reports a miss
+  (`EffectPorts.onTick(written = false)`) for a `Tick` whose write failed, and for one after it that
+  had nothing to write (the gauge had not moved), so a steady reading over a full disk is not
+  mistaken for a healthy one. After settle, a miss is what makes the pump quiet; the last beat may
+  already be hours old, so the next check says so. When the writes come back during a settled hold there may be no broadcast for an hour, so the first check
+  after the recovery re-posts what `LiveFeed` now holds, forced. On the tick the next tick does it.
+- **A miss owes that re-post even when no check saw the quiet.** The broadcast that brings the good
+  reading posts it before the pump has written it, so the post is dropped as quiet, and the beat
+  lands a moment later. If one write was refused and the next went through between two checks,
+  neither check would find anything wrong, and the older reading would stand until the next
+  broadcast. So `miss` counts, and the first check that finds the pump healthy again compares the
+  count with the last one it answered.
+- **A plug-in starts the watch clean** (`QuietWatch.opened`). The spell the last charge ended in is
+  not this one's: carried over, it left the new charge's first re-post unforced, and the gate could
+  drop it for another minute.
+- **The beat is stamped by the pump** — `EffectRunner.handle` reports a written tick
+  (`EffectPorts.onTick`) after a `Tick` input whose every effect ran, unless the last write before
+  it was refused — not by the tick loop. A tick loop that keeps sampling into a pump stuck on a blocked write is no healthier
+  than one that stopped, and `LiveFeed`, which every in-app surface reads, has frozen either way.
+  `startTicking` also stamps it, or the instant between the pump writing `TICK` and the ticker
+  starting would see a beat from before the settle.
 - **The sample is `LiveFeed`'s**, the last one the pump persisted — the same reading the app's own
   rows judge, so the shade and the app agree. `LiveFeed.onOpen` clears it, so a session can never
   re-post the previous one's reading.
@@ -277,6 +310,14 @@ weight:
   is a `Handler` timer on the same clock). A suspended CPU stalls the ticker and this loop alike;
   measuring on `elapsedRealtime` would let the first check after a wake beat the first resumed tick
   and hold a false "quiet" for five seconds.
+
+**One case is not covered:** a write that blocks, rather than fails, during a settled hold. The pump
+never gets to call `miss`, and on broadcasts silence alone proves nothing, so each broadcast still
+posts the reading it took.
+
+The host app's service tests pin a session whose log directory is refused at plug-in: a minute on,
+the notification that stands is the quiet one, and it stays once the gate opens again.
+`QuietWatchTest` pins the rules above on a hand clock.
 
 The loop sets no alarm and holds no wakelock, so it adds no wakeups: a session is open only while
 plugged in, where Doze and App Standby do not apply.
@@ -308,15 +349,32 @@ What holds now:
 
 - **Every effect runs**, the closing ones above all. A session whose `session_end` could not be
   written is still closed, and its wakelock still released.
+- **A log that could not be created is created later in the same charge.** The machine emits
+  `OpenLog` once, at plug-in, so until 2026-12-24 a disk that was full for that one second lost the
+  whole charge, even if space came back a minute later. The runner keeps the session's header, and
+  while the machine is recording and no log is open, every `Append` tries the open again before it
+  writes. The late log starts at the line that opened it: that line's time is its header's start and
+  its name, and everything else in the header is the plug-in's. Every reader takes a session's
+  length as its end minus its start, so a header carrying the plug-in's time would claim an hour
+  nothing recorded. It is the same shape as a charge the service first meets partway through.
+  `LiveFeed` opens with it, in the sampling mode the session is in by then, and
+  `EffectPorts.onLateOpen` gives `NewestRecap` the new name before the file exists, or a slow
+  start-up read could take the open log for the charge before. It holds nothing from before it
+  opened: its first lines, `session_start` included, were refused with everything else
+  (`ndjson-format.md`). Each line tries once, about one failed open a second on the tick, for as
+  long as the refusal lasts; that is the price of losing no more than a second once it ends. An unplug does not open one. The machine has stopped recording by the time
+  `session_end` is written, so a charge that never got a log leaves no file.
 - **A later open succeeds.** `RawLogWriter.open` is all or nothing (a header that cannot be written
-  closes the writer again), and `OpenLog` closes a log that is somehow still open before it opens
-  the next, so a new session never writes into the previous one's file.
+  closes the writer again and deletes the file it had started, or the retry would write a second
+  header after half of the first), and `OpenLog` closes a log that is somehow still open before it
+  opens the next, so a new session never writes into the previous one's file.
 - **Any `Exception` is contained; an `Error` is not.** After an `OutOfMemoryError` there is no state
   worth keeping, and the process should end. `RawLogWriter`'s two `IllegalStateException`s stay:
   they say a caller got the order wrong, and the runner is what keeps them from being fatal.
 - **A failed batch is not a beat.** `handle` returns false when any effect failed, and beats the
   quiet watch only after a clean `Tick`; no other input beats it. A disk that refuses every sample
-  goes quiet in the shade after a minute, exactly as a stalled ticker does.
+  goes quiet in the shade after a minute, exactly as a stalled ticker does. That takes the dropped
+  tick posts as well as the missing beat ("The quiet re-post", above).
 - **What was not written is not shown.** A sample whose write failed reaches neither `LiveFeed` nor
   the gauge probe; both read what the log holds.
 
