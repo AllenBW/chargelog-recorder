@@ -41,6 +41,8 @@ app produced it, which is why the field is there.
 
 ## [Unreleased]
 
+## [1.2.0] — 2026-12-24
+
 ### Fixed
 
 - A session log that could not be created at plug-in (a full disk, a directory that refused the
